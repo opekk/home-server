@@ -1,4 +1,10 @@
 {
+  "exams": {
+    "full_name": "opekk/exams",
+    "static_index": true,
+    "path": "/app/repo/projects/exams",
+    "branch": "main"
+  },
   "portfolio": {
     "service": "portfolio",
     "path": "/app/repo/projects/portfolio",

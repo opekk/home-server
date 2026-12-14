@@ -1,27 +1,37 @@
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import subprocess
+import tempfile
+import urllib.request
 
+from concurrent.futures import ThreadPoolExecutor
 from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 REPOS_CONFIG = "/app/repos.json"
+# Fetch the latest branch in order so a slow download can't undo a newer one.
+STATIC_DEPLOYS = ThreadPoolExecutor(max_workers=1)
 
 SKIP_TYPES = {"docs", "chore", "style", "test", "ci"}
 SKIP_MARKER_RE = re.compile(r"\[skip (?:deploy|ci)\]", re.IGNORECASE)
 CC_PREFIX_RE = re.compile(r"^(\w+)(?:\([^)]*\))?!?:")
 
 
-def should_skip_deploy(commit_messages):
+def should_skip_deploy(commit_messages, *, static_index=False):
     if not commit_messages:
         return False, "no commits in payload"
 
     for msg in commit_messages:
         if SKIP_MARKER_RE.search(msg):
             return True, "[skip deploy] / [skip ci] marker found"
+
+    if static_index:
+        return False, "static content update"
 
     types = []
     for msg in commit_messages:
@@ -48,6 +58,34 @@ def verify_signature(payload: bytes, signature: str) -> bool:
 def load_repos():
     with open(REPOS_CONFIG) as f:
         return json.load(f)
+
+
+def deploy_static_index(config, token):
+    repo = config["full_name"]
+    directory = Path(config["path"])
+    try:
+        request = urllib.request.Request(
+            f"https://api.github.com/repos/{repo}/contents/index.html?ref={config['branch']}",
+            headers={
+                "Accept": "application/vnd.github.raw+json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        with urllib.request.urlopen(request, timeout=30) as response:
+            html = response.read()
+        if html.rstrip()[-7:].lower() != b"</html>":
+            raise ValueError("Expected a complete index.html")
+
+        # Keep Caddy's bind mount in place and replace only the finished page.
+        directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            page = Path(staging) / "index.html"
+            page.write_bytes(html)
+            page.chmod(0o644)
+            page.replace(directory / "index.html")
+        print(f"Published {repo} to {directory}/index.html")
+    except Exception:
+        logging.exception("Failed to publish %s", repo)
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
@@ -82,7 +120,8 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"Invalid JSON payload")
             return
         ref = data.get("ref", "")
-        repo_name = data.get("repository", {}).get("name", "unknown")
+        repository = data.get("repository", {})
+        repo_name = repository.get("name", "unknown")
 
         print(f"Push to {repo_name} on {ref}")
 
@@ -103,14 +142,21 @@ class WebhookHandler(BaseHTTPRequestHandler):
         config = repos[repo_name]
         branch = config.get("branch", "main")
 
-        if ref != f"refs/heads/{branch}":
+        if config.get("full_name") and repository.get("full_name") != config["full_name"]:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"Ignored repository")
+            return
+
+        if ref != f"refs/heads/{branch}" or data.get("deleted"):
             self.send_response(200)
             self.end_headers()
             self.wfile.write(f"Ignored branch: {ref}".encode())
             return
 
         commit_messages = [c.get("message", "") for c in data.get("commits", [])]
-        skip, reason = should_skip_deploy(commit_messages)
+        static_index = config.get("static_index", False)
+        skip, reason = should_skip_deploy(commit_messages, static_index=static_index)
         if skip:
             print(f"Skipping deploy for {repo_name}: {reason}")
             self.send_response(200)
@@ -119,17 +165,26 @@ class WebhookHandler(BaseHTTPRequestHandler):
             return
         print(f"Proceeding with deploy for {repo_name}: {reason}")
 
-        subprocess.Popen(
-            [
-                "/bin/sh", "/app/deploy.sh",
-                repo_name,
-                config["clone_url"],
-                config["path"],
-                config["service"],
-                branch,
-            ],
-            cwd="/app/repo",
-        )
+        if static_index:
+            token = os.environ.get("EXAMS_GITHUB_TOKEN")
+            if not token:
+                self.send_response(503)
+                self.end_headers()
+                self.wfile.write(b"EXAMS_GITHUB_TOKEN is not configured")
+                return
+            STATIC_DEPLOYS.submit(deploy_static_index, config, token)
+        else:
+            subprocess.Popen(
+                [
+                    "/bin/sh", "/app/deploy.sh",
+                    repo_name,
+                    config["clone_url"],
+                    config["path"],
+                    config["service"],
+                    branch,
+                ],
+                cwd="/app/repo",
+            )
 
         self.send_response(200)
         self.end_headers()

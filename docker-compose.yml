@@ -92,6 +92,7 @@ services:
       - /tmp
     environment:
       - WEBHOOK_SECRET=${WEBHOOK_SECRET}
+      - EXAMS_GITHUB_TOKEN=${EXAMS_GITHUB_TOKEN:-}
       - DOCKER_CONFIG=/tmp/.docker
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
